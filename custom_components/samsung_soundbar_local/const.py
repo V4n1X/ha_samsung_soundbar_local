@@ -13,6 +13,7 @@ SOURCES = ["hdmi1", "hdmi2", "optical", "bt", "aux", "din"]
 # Inputs verified per model. On the HW-Q950T "optical" is the D.IN / TV ARC
 # input, "din" only reports back as "optical" and "aux" never answers.
 MODEL_SOURCES = {
+    "HW-Q900T": ["hdmi1", "hdmi2", "optical", "bt"],
     "HW-Q950T": ["hdmi1", "hdmi2", "optical", "bt"],
 }
 

@@ -1,6 +1,8 @@
 """Coordinate core state and optional model-specific features."""
 
+import asyncio
 import logging
+from contextlib import aclosing
 from datetime import timedelta
 from typing import Any
 
@@ -13,8 +15,10 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .api import SoundbarAPI, SoundbarAPIError, SoundbarUnsupportedError
 from .const import CONF_EQ_PRESETS, DEFAULT_PORT, DEFAULT_SCAN_INTERVAL, DOMAIN
+from .events import async_events
 
 _LOGGER = logging.getLogger(__name__)
+RECONNECT_DELAY = 30
 type SoundbarConfigEntry = ConfigEntry[SoundbarCoordinator]
 
 
@@ -35,6 +39,8 @@ class SoundbarCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         }
         self._unsupported: set[str] = set()
         self._optional_retry_at: dict[str, float] = {}
+        # Changes received while a poll runs, None between polls.
+        self._changed: dict[str, Any] | None = None
         self.device_info = DeviceInfo(
             identifiers={(DOMAIN, entry.unique_id)},
             connections={(CONNECTION_NETWORK_MAC, entry.unique_id)},
@@ -70,7 +76,67 @@ class SoundbarCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 },
             )
 
+    async def async_listen(self) -> None:
+        """Apply live updates; polling covers the time without a connection."""
+        # Every poll is echoed on this connection, so silence means it is dead.
+        idle_timeout = max(60, 3 * self.update_interval.total_seconds())
+        while True:
+            try:
+                async with aclosing(
+                    async_events(self.api.ip, self.api.port, idle_timeout)
+                ) as events:
+                    async for key, value in events:
+                        self._apply_event(key, value)
+                _LOGGER.debug("Live updates: connection closed")
+            except TimeoutError:
+                _LOGGER.debug("Live updates: no message, connecting again")
+                continue
+            except OSError as err:
+                _LOGGER.debug("Live updates: %r", err)
+            await asyncio.sleep(RECONNECT_DELAY)
+
+    def _apply_event(self, key: str, value: Any) -> None:
+        """Take over a change without asking the soundbar again.
+
+        Responses to our own requests arrive here as well, so a refresh for
+        each of them would never end.
+        """
+        if key in self._unsupported:
+            return
+        # The value is there again, so let the next poll read it.
+        self._optional_retry_at.pop(key, None)
+        if self._changed is not None:
+            self._changed[key] = value
+        if not self.data:
+            return
+        if key == "power" and value and not self.data["power"]:
+            # Nothing but the power state is known while the soundbar is off.
+            if self._changed is None:
+                self.config_entry.async_create_task(
+                    self.hass, self.async_request_refresh()
+                )
+            return
+        if not self.data["power"] or self.data.get(key) == value:
+            return
+        off = key == "power"
+        self.data = {"power": False} if off else {**self.data, key: value}
+        self.async_update_listeners()
+
     async def _async_update_data(self) -> dict[str, Any]:
+        self._changed = {}
+        try:
+            data = await self._async_poll()
+            if not data["power"] and self._changed.get("power"):
+                # Switched on after the poll had read the power state.
+                data = await self._async_poll()
+            # A change during the poll is newer than what the poll read before.
+            if not data["power"] or self._changed.get("power") is False:
+                return {"power": False}
+            return {**data, **self._changed}
+        finally:
+            self._changed = None
+
+    async def _async_poll(self) -> dict[str, Any]:
         try:
             power = await self.api.get_power() == "1"
             if not power:

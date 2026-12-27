@@ -23,7 +23,9 @@ from custom_components.samsung_soundbar_local.api import (
 from custom_components.samsung_soundbar_local.config_flow import STEP_USER_DATA_SCHEMA
 from custom_components.samsung_soundbar_local.const import DOMAIN
 from custom_components.samsung_soundbar_local.coordinator import SoundbarCoordinator
+from custom_components.samsung_soundbar_local.events import async_events
 
+COORDINATOR = "custom_components.samsung_soundbar_local.coordinator"
 ROOT = Path(__file__).resolve().parents[1]
 MAC = ":".join(f"{value:02x}" for value in range(6))
 
@@ -211,9 +213,10 @@ class ReleaseTests(unittest.IsolatedAsyncioTestCase):
             SamsungSoundbarEntity,
         )
 
-        coordinator = SoundbarCoordinator(self.hass, entry(model="HW-Q950T"))
-        player = SamsungSoundbarEntity(coordinator, None)
-        self.assertEqual(player.source_list, ["hdmi1", "hdmi2", "optical", "bt"])
+        for model in ("HW-Q900T", "HW-Q950T"):
+            coordinator = SoundbarCoordinator(self.hass, entry(model=model))
+            player = SamsungSoundbarEntity(coordinator, None)
+            self.assertEqual(player.source_list, ["hdmi1", "hdmi2", "optical", "bt"])
         player.coordinator.api.set_input = AsyncMock()
         with self.assertRaises(ServiceValidationError) as err:
             await player.async_select_source("aux")
@@ -684,6 +687,269 @@ class ToneAndRearLevelTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(
                 await self.hass.config_entries.async_unload(config_entry.entry_id)
             )
+
+
+METHODS = {
+    "GetPowerStatus": ("PowerStatus", "powerStatus"),
+    "GetVolume": ("VolumeLevel", "volume"),
+    "GetMute": ("MuteStatus", "mute"),
+    "GetFunc": ("CurrentFunc", "function"),
+    "GetSoundMode": ("SoundMode", "soundMode"),
+}
+
+
+class FakeSoundbar:
+    """Answers like a HW-Q900T: every response goes to all open connections."""
+
+    def __init__(self):
+        self.values = {
+            "powerStatus": "1",
+            "volume": "20",
+            "mute": "off",
+            "function": "hdmi1",
+            "soundMode": "standard",
+        }
+        self.requests = []
+        self.writers = set()
+        self.before_response = None
+
+    async def start(self):
+        self.server = await asyncio.start_server(self._client, "127.0.0.1", 0)
+        self.port = self.server.sockets[0].getsockname()[1]
+
+    async def stop(self):
+        self.server.close()
+        self.drop()
+
+    def drop(self):
+        for writer in self.writers:
+            writer.close()
+
+    @staticmethod
+    def message(method, field, value):
+        body = (
+            f'<?xml version="1.0" encoding="UTF-8"?><UIC><method>{method}</method>'
+            f'<response result="ok"><{field}>{value}</{field}></response></UIC>'
+        )
+        return (
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n"
+            f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n{body}"
+        ).encode()
+
+    def push(self, name, value=None):
+        """Send a value to everyone, as after a change made elsewhere."""
+        method, field = METHODS[name]
+        if value is not None:
+            self.values[field] = value
+        for writer in self.writers:
+            writer.write(self.message(method, field, self.values[field]))
+
+    async def _client(self, reader, writer):
+        self.writers.add(writer)
+        try:
+            while request := await reader.readuntil(b"\r\n\r\n"):
+                name = request.split(b"%3Cname%3E")[1].split(b"%3C")[0].decode()
+                self.requests.append(name)
+                if name in METHODS:
+                    self.push(name)
+                    if self.before_response:
+                        self.before_response(name)
+                else:
+                    body = '<UIC><response result="ng"/></UIC>'
+                    writer.write(
+                        f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n"
+                        f"Connection: close\r\n\r\n{body}".encode()
+                    )
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            self.writers.discard(writer)
+            writer.close()
+
+
+class LiveUpdateTests(unittest.IsolatedAsyncioTestCase):
+    """Changes the soundbar sends without a request."""
+
+    async def asyncSetUp(self):
+        await ReleaseTests.asyncSetUp(self)
+        self.bar = FakeSoundbar()
+        await self.bar.start()
+        self.entry = entry(host="127.0.0.1", port=self.bar.port, scan_interval=3600)
+        await self.hass.config_entries.async_add(self.entry)
+        await self.hass.async_block_till_done()
+        self.coordinator = self.entry.runtime_data
+        await self.until(
+            lambda: self.bar.writers and self.hass.states.async_all("media_player")
+        )
+
+    async def asyncTearDown(self):
+        await self.hass.config_entries.async_unload(self.entry.entry_id)
+        await self.bar.stop()
+        await ReleaseTests.asyncTearDown(self)
+
+    async def until(self, condition):
+        async with asyncio.timeout(10):
+            while not condition():
+                await asyncio.sleep(0.01)
+
+    def player(self):
+        return self.hass.states.async_all("media_player")[0]
+
+    async def test_changes_arrive_without_a_request(self):
+        self.bar.requests.clear()
+        self.bar.push("GetVolume", "35")
+        self.bar.push("GetMute", "on")
+        self.bar.push("GetFunc", "hdmi2")
+        await self.until(lambda: self.player().attributes.get("source") == "hdmi2")
+        self.assertEqual(self.player().attributes["volume_level"], 0.35)
+        self.assertTrue(self.player().attributes["is_volume_muted"])
+        self.bar.push("GetPowerStatus", "0")
+        await self.until(lambda: self.player().state == "off")
+        self.assertEqual(self.bar.requests, [])
+
+    async def test_responses_to_own_requests_do_not_loop(self):
+        await self.coordinator.async_refresh()
+        self.bar.requests.clear()
+        with patch.object(
+            self.coordinator, "async_update_listeners"
+        ) as update_listeners:
+            for name in METHODS:
+                self.bar.push(name)
+            await asyncio.sleep(0.3)
+        update_listeners.assert_not_called()
+        self.assertEqual(self.bar.requests, [])
+
+    async def test_power_on_reads_the_other_values_once(self):
+        self.bar.push("GetPowerStatus", "0")
+        await self.until(lambda: self.player().state == "off")
+        self.bar.push("GetVolume", "7")  # says nothing while off
+        self.bar.requests.clear()
+        for _ in range(4):  # seen on a HW-Q900T
+            self.bar.push("GetPowerStatus", "1")
+        await self.until(lambda: self.player().state == "on")
+        self.assertEqual(self.player().attributes["volume_level"], 0.07)
+        await asyncio.sleep(0.3)
+        self.assertEqual(self.bar.requests.count("GetVolume"), 1)
+
+    async def test_change_during_a_poll_is_not_lost(self):
+        # The volume changes after the poll has read it.
+        def change(name):
+            if name == "GetFunc":
+                self.bar.push("GetVolume", "50")
+
+        self.bar.before_response = change
+        await self.coordinator.async_refresh()
+        await asyncio.sleep(0.1)
+        self.assertEqual(self.coordinator.data["volume"], 50)
+
+        def off(name):
+            if name == "GetSoundMode":
+                self.bar.push("GetPowerStatus", "0")
+
+        self.bar.before_response = off
+        await self.coordinator.async_refresh()
+        await asyncio.sleep(0.1)
+        self.assertEqual(self.coordinator.data, {"power": False})
+
+    async def test_power_on_during_a_poll_is_not_lost(self):
+        self.bar.push("GetPowerStatus", "0")
+        await self.until(lambda: self.player().state == "off")
+
+        get_power = self.coordinator.api.get_power
+
+        async def slow_get_power():
+            value = await get_power()
+            if value == "0":
+                self.bar.push("GetPowerStatus", "1")
+                await asyncio.sleep(0.1)
+            return value
+
+        with patch.object(self.coordinator.api, "get_power", slow_get_power):
+            await self.coordinator.async_refresh()
+        self.assertEqual(self.player().state, "on")
+        self.assertEqual(self.player().attributes["volume_level"], 0.2)
+
+    async def test_values_polling_skips_do_not_flicker(self):
+        # The fake rejects GetWooferLevel; a failed read waits for its retry.
+        self.assertIn("woofer_level", self.coordinator._unsupported)
+        self.coordinator._optional_retry_at["sound_mode"] = float("inf")
+        await self.coordinator.async_refresh()
+        self.assertIsNone(self.coordinator.data["sound_mode"])
+        for writer in self.bar.writers:
+            writer.write(FakeSoundbar.message("WooferLevel", "level", 3))
+        self.bar.push("GetSoundMode", "game")
+        await self.until(lambda: self.coordinator.data["sound_mode"] == "game")
+        self.assertIsNone(self.coordinator.data["woofer_level"])
+        await self.coordinator.async_refresh()
+        self.assertEqual(self.coordinator.data["sound_mode"], "game")
+
+    async def test_split_joined_and_unknown_messages(self):
+        two = FakeSoundbar.message("VolumeLevel", "volume", 41)
+        two += FakeSoundbar.message("MuteStatus", "mute", "on")
+        for position in (10, len(two) // 2 - 3, len(two) - 4):
+            self.bar.push("GetVolume", "20")
+            self.bar.push("GetMute", "off")
+            await self.until(lambda: self.coordinator.data["volume"] == 20)
+            writer = next(iter(self.bar.writers))
+            for bad in (b"<UIC><broken></UIC>", b"<UIC><method>New</method></UIC>"):
+                writer.write(bad)
+            for method, field, value in (
+                ("VolumeLevel", "volume", "x"),
+                ("VolumeLevel", "volume", 101),
+                ("VolumeLevel", "volume", -1),
+                ("MuteStatus", "mute", "maybe"),
+                ("PowerStatus", "powerStatus", "2"),
+            ):
+                writer.write(FakeSoundbar.message(method, field, value))
+            writer.write(two[:position])
+            await asyncio.sleep(0.05)
+            writer.write(two[position:])
+            await self.until(lambda: self.coordinator.data["mute"])
+            self.assertEqual(self.coordinator.data["volume"], 41)
+
+    async def test_reconnects_and_stops_on_unload(self):
+        with patch(f"{COORDINATOR}.RECONNECT_DELAY", 0.05):
+            self.bar.drop()
+            await self.until(lambda: not self.bar.writers)
+            self.assertEqual(self.player().state, "on")
+            await self.until(lambda: self.bar.writers)
+        self.bar.push("GetVolume", "33")
+        await self.until(lambda: self.coordinator.data["volume"] == 33)
+        await self.hass.config_entries.async_unload(self.entry.entry_id)
+        await self.until(lambda: not self.bar.writers)
+        self.assertEqual(self.entry._background_tasks, set())
+
+    async def test_endless_message_ends_the_connection(self):
+        async def read():
+            async for _ in async_events("127.0.0.1", self.bar.port, 5):
+                pass
+
+        others = set(self.bar.writers)
+        task = asyncio.create_task(read())
+        await self.until(lambda: self.bar.writers - others)
+        (self.bar.writers - others).pop().write(b"<UIC>" * 20000)
+        with self.assertRaises(ConnectionError):
+            await task
+
+    async def test_reconnects_at_once_after_silence(self):
+        calls = []
+
+        async def silent(*_):
+            calls.append(1)
+            if len(calls) == 3:
+                await asyncio.Event().wait()
+            raise TimeoutError
+            yield
+
+        with patch(f"{COORDINATOR}.async_events", silent):
+            task = asyncio.create_task(self.coordinator.async_listen())
+            await self.until(lambda: len(calls) == 3)
+            task.cancel()
+
+    async def test_silent_connection_is_replaced(self):
+        with self.assertRaises(TimeoutError):
+            async for _ in async_events("127.0.0.1", self.bar.port, 0.1):
+                pass
 
 
 class FormSchemaTests(unittest.TestCase):
