@@ -116,7 +116,7 @@ Selectable inputs depend on the model:
 
 | Model | Inputs |
 | --- | --- |
-| HW-Q950T (verified) | `hdmi1`, `hdmi2`, `optical`, `bt` |
+| HW-Q900T, HW-Q950T (verified) | `hdmi1`, `hdmi2`, `optical`, `bt` |
 | Other models | `hdmi1`, `hdmi2`, `optical`, `bt`, `aux`, `din` |
 
 On the HW-Q950T, `optical` is the value the soundbar reports for the input the

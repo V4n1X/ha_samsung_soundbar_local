@@ -213,9 +213,10 @@ class ReleaseTests(unittest.IsolatedAsyncioTestCase):
             SamsungSoundbarEntity,
         )
 
-        coordinator = SoundbarCoordinator(self.hass, entry(model="HW-Q950T"))
-        player = SamsungSoundbarEntity(coordinator, None)
-        self.assertEqual(player.source_list, ["hdmi1", "hdmi2", "optical", "bt"])
+        for model in ("HW-Q900T", "HW-Q950T"):
+            coordinator = SoundbarCoordinator(self.hass, entry(model=model))
+            player = SamsungSoundbarEntity(coordinator, None)
+            self.assertEqual(player.source_list, ["hdmi1", "hdmi2", "optical", "bt"])
         player.coordinator.api.set_input = AsyncMock()
         with self.assertRaises(ServiceValidationError) as err:
             await player.async_select_source("aux")
